@@ -55,7 +55,8 @@ To run it:
 2. In Spark, click **⤓ Get updater** (or open
    https://sparkjl.netlify.app/tools/update-spark.bat). If the browser or Windows warns
    about the file, choose **Keep** / **More info → Run anyway**.
-3. Be logged in to Pinterest in Firefox (the script uses those cookies).
+3. Be logged in to Pinterest in Firefox. The script reads that login itself (Firefox can
+   stay open), so it can see your secret boards; the summary says whether it found it.
 4. Double-click `update-spark.bat`. The first time, pick your Spark folder in the window
    that opens; later runs remember it (press **C** at the start to change it).
 5. When the folder has synced to Google Drive, press **Refresh** in Spark.

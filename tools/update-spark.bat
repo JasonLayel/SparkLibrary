@@ -15,11 +15,15 @@ What it does:
     Pinterest pin ID or image hash in its file name. Images it downloads are
     remembered, so deleting one later doesn't bring it back.
 """
+import glob
 import json
 import os
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 PINTEREST_USER = "JasonLayel"
@@ -57,6 +61,8 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 KNOWN_FILE = os.path.join(DATA_DIR, "known-images.json")
 FILTER_FILE = os.path.join(DATA_DIR, "gallery-dl-filter.json")
 ARCHIVE_FILE = os.path.join(DATA_DIR, "gdl-archive.sqlite3")
+COOKIES_FILE = os.path.join(DATA_DIR, "pinterest-cookies.txt")   # deleted again at the end of each run
+LOG_FILE = os.path.join(DATA_DIR, "gallery-dl.log")
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".heic", ".heif"}
 # A pin ID, alone ("311944711663121720") or as gallery-dl names it ("pinterest_311944711663121720_2"),
@@ -188,6 +194,82 @@ def scan(folder):
     return ids, hashes, counts, matched, unmatched
 
 
+def firefox_pinterest_cookies():
+    """Save your Pinterest login from Firefox as a cookies.txt for gallery-dl.
+
+    gallery-dl's own Firefox reader ignores the changes Firefox keeps in cookies.sqlite-wal
+    while it's running, which is often where a recent Pinterest login lives. Copying both
+    files and opening the copy lets SQLite apply those changes. Returns a status message,
+    and leaves COOKIES_FILE in place only when a Pinterest login was found."""
+    profiles = os.path.join(os.environ.get("APPDATA", ""), "Mozilla", "Firefox", "Profiles")
+    databases = sorted(glob.glob(os.path.join(profiles, "*", "cookies.sqlite")), key=os.path.getmtime, reverse=True)
+    if not databases:
+        return "Couldn't find Firefox's cookies, so only your public boards are visible."
+    for db in databases:
+        tmp = tempfile.mkdtemp(prefix="spark-cookies-")
+        try:
+            copy = os.path.join(tmp, "cookies.sqlite")
+            shutil.copyfile(db, copy)
+            for suffix in ("-wal", "-shm"):
+                if os.path.exists(db + suffix):
+                    try:
+                        shutil.copyfile(db + suffix, copy + suffix)
+                    except OSError:
+                        pass
+            con = sqlite3.connect(copy)
+            try:
+                ms = con.execute("PRAGMA user_version").fetchone()[0] >= 16
+                rows = con.execute(
+                    "SELECT host, path, isSecure, expiry, name, value FROM moz_cookies "
+                    "WHERE host LIKE '%pinterest.%' AND NOT INSTR(originAttributes, 'userContextId=')").fetchall()
+            finally:
+                con.close()
+        except (OSError, sqlite3.Error):
+            continue
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if not any(r[4] == "_pinterest_sess" for r in rows):
+            continue
+        now = int(time.time())
+        lines = ["# Netscape HTTP Cookie File"]
+        for host, path, secure, expiry, name, value in rows:
+            expires = int(expiry / 1000) if ms and expiry else int(expiry or 0)
+            if expires == 0:
+                expires = now + 86400          # session cookie
+            if expires < now:
+                continue
+            lines.append("\t".join([host, "TRUE" if host.startswith(".") else "FALSE", path or "/",
+                                    "TRUE" if secure else "FALSE", str(expires), name, value]))
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(COOKIES_FILE, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        return "Using your Pinterest login from Firefox."
+    return ("No Pinterest login found in Firefox, so only your public boards are visible. "
+            "Log in at pinterest.com in Firefox, then run this again.")
+
+
+def login_args():
+    if os.path.exists(COOKIES_FILE):
+        return ["--cookies", COOKIES_FILE]
+    return [] if BROWSER == "firefox" else ["--cookies-from-browser", BROWSER]
+
+
+def gdl_logged(args):
+    """Run gallery-dl; return its exit code and the warnings/errors it logged."""
+    try:
+        os.remove(LOG_FILE)
+    except OSError:
+        pass
+    rc = gdl(["--write-log", LOG_FILE] + args).returncode
+    issues = []
+    try:
+        with open(LOG_FILE, encoding="utf-8", errors="replace") as f:
+            issues = [line.strip() for line in f if re.search(r"\]\[(warning|error)\]", line, re.I)]
+    except OSError:
+        pass
+    return rc, issues
+
+
 def gdl(args, capture=False):
     cmd = [sys.executable, "-m", "gallery_dl", *args]
     if capture:
@@ -201,7 +283,7 @@ def upgrade_gallery_dl():
 
 def list_boards():
     """[(board name, board URL, pin count)] from gallery-dl's board listing (no pins are downloaded)."""
-    r = gdl(["--cookies-from-browser", BROWSER, "-j", f"https://www.pinterest.com/{PINTEREST_USER}/"], capture=True)
+    r = gdl(login_args() + ["-j", f"https://www.pinterest.com/{PINTEREST_USER}/"], capture=True)
     try:
         messages = json.loads(r.stdout or "[]")
     except ValueError:
@@ -276,6 +358,12 @@ def main():
                 return
 
     print("\nReading your Pinterest boards...")
+    try:
+        os.remove(COOKIES_FILE)
+    except OSError:
+        pass
+    login = firefox_pinterest_cookies() if BROWSER == "firefox" else f"Using your {BROWSER.title()} login."
+    print(login)
     boards, problem = list_boards()
     results, missing = [], []
     if not boards:
@@ -304,9 +392,9 @@ def main():
             print(f"\n=== Pinterest \"{name}\" -> {where(target)} ===")
             had = image_count(target)
             save_json(FILTER_FILE, {"extractor": {"file-filter": filter_expr(ids, hashes)}})
-            rc = gdl(["--config", FILTER_FILE, "--cookies-from-browser", BROWSER, "--download-archive", ARCHIVE_FILE,
-                      "--sleep-request", "0.5", "-D", target, url]).returncode
-            results.append((name, pins, where(target), image_count(target) - had, rc))
+            rc, issues = gdl_logged(["--config", FILTER_FILE] + login_args() + ["--download-archive", ARCHIVE_FILE,
+                                    "--sleep-request", "0.5", "-D", target, url])
+            results.append((name, pins, where(target), image_count(target) - had, rc, issues))
             if os.path.isdir(target):  # a pin saved to two boards only comes down once
                 new_ids, new_hashes, _, _, _ = scan(target)
                 ids |= new_ids
@@ -321,9 +409,13 @@ def main():
             save_json(FILTER_FILE, {"extractor": {"file-filter": "num == 1"}})
             args = ["--config", FILTER_FILE] + args
         had = image_count(target)
-        rc = gdl(args).returncode
-        art = (where(target), image_count(target) - had, rc)
+        rc, issues = gdl_logged(args)
+        art = (where(target), image_count(target) - had, rc, issues)
 
+    try:
+        os.remove(COOKIES_FILE)   # don't leave a copy of your login lying around
+    except OSError:
+        pass
     after_ids, after_hashes, _, _, _ = scan(spark)
     sort_ids, sort_hashes, _, _, _ = scan(sorting)
     save_json(KNOWN_FILE, {"ids": sorted(ids | after_ids | sort_ids),
@@ -331,16 +423,26 @@ def main():
     settings["first_run_done"] = True
     save_json(SETTINGS_FILE, settings)
 
-    problems = "  <- problems; scroll up for yellow/red lines"
+    def show_issues(rc, issues):
+        for line in issues[:2]:
+            print("      " + line[:180])
+        if len(issues) > 2:
+            print(f"      ...and {len(issues) - 2} more")
+        if rc and not issues:
+            print("      gallery-dl reported a problem; scroll up for yellow/red lines")
+
     print("\n=== Done ===")
-    for name, pins, folder, new, rc in results:
-        print(f"  Pinterest \"{name}\"{pin_text(pins)} -> {folder}: {new} new{problems if rc else ''}")
+    print("  " + login)
+    for name, pins, folder, new, rc, issues in results:
+        print(f"  Pinterest \"{name}\"{pin_text(pins)} -> {folder}: {new} new")
+        show_issues(rc, issues)
     for name in missing:
         print(f"  Not downloaded: no Pinterest board called \"{name}\".")
     if missing and boards:
         print("  Your boards are: " + ", ".join(b[0] for b in boards))
     if art:
-        print(f"  ArtStation likes -> {art[0]}: {art[1]} new{problems if art[2] else ''}")
+        print(f"  ArtStation likes -> {art[0]}: {art[1]} new")
+        show_issues(art[2], art[3])
     else:
         print("  ArtStation: paused (ARTSTATION_MODE is \"off\").")
     if any(os.path.basename(r[2]).lower() == TO_SORT.lower() and r[3] for r in results):
