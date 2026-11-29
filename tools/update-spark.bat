@@ -26,6 +26,10 @@ import sys
 import tempfile
 import time
 
+VERSION = "2026-11-29.1"   # bump on every change so installed copies update themselves
+UPDATE_URLS = ("https://raw.githubusercontent.com/JasonLayel/SparkLibrary/main/tools/update-spark.bat",
+               "https://sparkjl.netlify.app/tools/update-spark.bat")
+
 PINTEREST_USER = "JasonLayel"
 ARTSTATION_LIKES = "https://www.artstation.com/jasonlayel/likes"
 # "all" = every image of each liked project, "main" = only each project's first image, "off" = skip ArtStation
@@ -395,8 +399,39 @@ def resolve_folder(spark, name):
     return os.path.join(spark, name)
 
 
+def self_update():
+    """Replace this file with the newest version from GitHub and run that instead, so the
+    updater never has to be downloaded again. Returns True if the newer version ran."""
+    me = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
+    if not me.lower().endswith(".bat") or os.environ.get("SPARK_UPDATED"):
+        return False
+    import urllib.request
+    for url in UPDATE_URLS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "spark-updater", "Cache-Control": "no-cache"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = resp.read()
+        except Exception:
+            continue
+        m = re.search(rb'^VERSION = "([^"]+)"', data, re.M)
+        if not data.startswith(b"@echo off") or not m:
+            continue
+        latest = m.group(1).decode("ascii", "replace")
+        if latest == VERSION:
+            return False
+        try:
+            with open(me, "wb") as f:
+                f.write(data)
+        except OSError:
+            return False
+        print(f"Updated the updater from version {VERSION} to {latest}.\n")
+        subprocess.run([sys.executable, "-x", me], env=dict(os.environ, SPARK_UPDATED="1"))
+        return True
+    return False
+
+
 def main():
-    print("Spark Studio library updater\n")
+    print(f"Spark Studio library updater (version {VERSION})\n")
     os.makedirs(DATA_DIR, exist_ok=True)
     settings = load_json(SETTINGS_FILE, {})
     spark = choose_spark_dir(settings)
@@ -567,7 +602,8 @@ if __name__ == "__main__":
     except Exception:
         pass
     try:
-        main()
+        if not self_update():
+            main()
     except KeyboardInterrupt:
         print("\nStopped.")
     except Exception as exc:
