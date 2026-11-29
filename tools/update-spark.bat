@@ -38,6 +38,8 @@ ARTSTATION_FOLDER = "ArtStation Likes"
 # Pinterest board -> Spark folder. Board names match ignoring case and punctuation ("&", "/", "and").
 # A rule with "loose": True also catches any board whose name contains that name.
 # "sorting": True puts the folder in _Sorting instead of the Spark folder.
+# Secret boards don't appear in Pinterest's board list, so they're opened by address; add
+# "url": "https://www.pinterest.com/JasonLayel/<board>/" to a rule if its address isn't found.
 BOARDS = [
     {"board": "Digital Painting",           "folder": "Environments"},
     {"board": "Sketching",                  "folder": "Character-Sketch"},
@@ -69,7 +71,9 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".heic"
 # and Pinterest's 32-character image code. Copy suffixes like " (1)" are allowed.
 PIN_ID_RE = re.compile(r"^(?:pinterest_(\d+)|(\d{9,20}))(?:[ _(-].*)?$", re.IGNORECASE)
 HASH_RE = re.compile(r"^([0-9a-f]{32})(?:[ _(-].*)?$", re.IGNORECASE)
-QUEUE = 6                                                    # gallery-dl -j message type for a board
+E_ID_RE = re.compile(r"^pinterest_(e\d+_[\w-]+)$")             # newer pins have IDs like "e1_AfqPSh..."
+DIRECTORY, URL, QUEUE = 2, 3, 6                              # gallery-dl -j message types
+VIDEO_EXTS = ("mp4", "m3u8")
 
 
 def norm(name):
@@ -180,12 +184,17 @@ def scan(folder):
             if ext.lower() not in IMAGE_EXTS:
                 continue
             counts[top] = counts.get(top, 0) + 1
+            stem = re.sub(r" \(\d+\)$", "", stem)
             m = PIN_ID_RE.match(stem)
             h = None if m else HASH_RE.match(stem)
+            e = None if (m or h) else E_ID_RE.match(stem)
             if m:
                 ids.add(m.group(1) or m.group(2))
             elif h:
                 hashes.add(h.group(1).lower())
+            elif e:
+                ids.add(e.group(1))
+                ids.add(re.sub(r"_\d+$", "", e.group(1)))   # without a video's media number
             else:
                 if len(unmatched) < 200:
                     unmatched.append((top, fn))
@@ -271,7 +280,7 @@ def gdl_logged(args):
 
 
 def gdl(args, capture=False):
-    cmd = [sys.executable, "-m", "gallery_dl", *args]
+    cmd = [sys.executable, "-m", "gallery_dl", "--config-ignore", *args]   # ignore any personal gallery-dl config
     if capture:
         return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     return subprocess.run(cmd)
@@ -297,7 +306,78 @@ def list_boards():
 
 def filter_expr(ids, hashes):
     """gallery-dl evaluates this for each file and skips it when False."""
-    return f"str(id) not in {set(ids)!r} and str(filename).lower() not in {set(hashes)!r}"
+    return (f"extension not in {VIDEO_EXTS!r} and str(id) not in {set(ids)!r}"
+            f" and str(filename).lower() not in {set(hashes)!r}")
+
+
+def slug_candidates(name):
+    out = []
+    for variant in (name.lower().replace("&", " "), name.lower().replace("&", " and ")):
+        slug = re.sub(r"[^a-z0-9]+", "-", variant).strip("-")
+        if slug and slug not in out:
+            out.append(slug)
+    return out
+
+
+def probe(url, count=5):
+    """The first few files gallery-dl sees on a board, without downloading.
+    Returns (files, whether the board opened, error message)."""
+    r = gdl(login_args() + ["-j", "--range", f"1-{count}", url], capture=True)
+    try:
+        messages = json.loads(r.stdout or "[]")
+    except ValueError:
+        messages = []
+    msgs = [m for m in messages if isinstance(m, list) and m]
+    files = [m[2] for m in msgs if m[0] == URL and len(m) >= 3 and isinstance(m[2], dict)]
+    opened = bool(files) or any(m[0] == DIRECTORY for m in msgs)
+    error = next((m[1].get("message", "") for m in msgs
+                  if m[0] == -1 and len(m) >= 2 and isinstance(m[1], dict)), "")
+    if not opened and not error:
+        error = ((r.stderr or "").strip().splitlines() or [""])[-1]
+    return files, opened, error
+
+
+def fetch_smaller(issues, target):
+    """Pinterest sometimes refuses a pin's full-size image (403). Save its 736px version
+    instead. Returns (number saved, the issues that remain)."""
+    import urllib.request
+    saved, remaining, pending = 0, [], None
+    for line in issues:
+        m = re.search(r"403 Forbidden' for '(https://i\.pinimg\.com/originals/[^']+)'", line)
+        if m:
+            if pending:
+                remaining.append(pending[1])
+            pending = (m.group(1), line)
+            continue
+        m = re.search(r"Failed to download (\S+)", line)
+        if m and pending:
+            url, warning = pending
+            pending = None
+            stem, ext = os.path.splitext(m.group(1))
+            small = url.replace("/originals/", "/736x/", 1)
+            for candidate, save_ext in ((small, ext), (re.sub(r"\.\w+$", ".jpg", small), ".jpg")):
+                try:
+                    req = urllib.request.Request(candidate, headers={
+                        "User-Agent": "Mozilla/5.0", "Referer": "https://www.pinterest.com/"})
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        data = resp.read()
+                    os.makedirs(target, exist_ok=True)
+                    with open(os.path.join(target, stem + save_ext), "wb") as f:
+                        f.write(data)
+                    saved += 1
+                    break
+                except Exception:
+                    continue
+            else:
+                remaining += [warning, line]
+            continue
+        if pending:
+            remaining.append(pending[1])
+            pending = None
+        remaining.append(line)
+    if pending:
+        remaining.append(pending[1])
+    return saved, remaining
 
 
 def pin_text(pins):
@@ -379,13 +459,29 @@ def main():
                 plan.append((name, url, pins, resolve_folder(sorting if rule.get("sorting") else spark, rule["folder"])))
             else:
                 skipped.append(name)
-        missing = [rule["board"] for rule in BOARDS
-                   if not rule.get("loose") and not any(board_rule(b[0]) is rule for b in boards)]
-        print(f"Found {len(boards)} boards.")
+        print(f"Found {len(boards)} boards in your board list.")
+        # Pinterest leaves secret boards out of that list, so open those directly by address.
+        for rule in BOARDS:
+            if rule.get("loose") or any(board_rule(b[0]) is rule for b in boards):
+                continue
+            print(f"Opening \"{rule['board']}\" directly...")
+            tried = []
+            candidates = ([rule["url"]] if rule.get("url") else []) + \
+                [f"https://www.pinterest.com/{PINTEREST_USER}/{slug}/" for slug in slug_candidates(rule["board"])]
+            for candidate in candidates:
+                files, opened, error = probe(candidate, 1)
+                if opened:
+                    board = (files[0].get("board") or {}) if files else {}
+                    plan.append((rule["board"], candidate, board.get("pin_count"),
+                                 resolve_folder(sorting if rule.get("sorting") else spark, rule["folder"])))
+                    break
+                tried.append(f"{candidate} ({error or 'not found'})")
+            else:
+                missing.append((rule["board"], tried))
         for name, _url, pins, target in plan:
             print(f"  {name}{pin_text(pins)} -> {where(target)}")
-        for name in missing:
-            print(f"Note: no board called \"{name}\" was found.")
+        for name, _tried in missing:
+            print(f"Note: couldn't open a board called \"{name}\".")
         if skipped:
             print("Not downloading these boards: " + ", ".join(skipped))
         for name, url, pins, target in plan:
@@ -394,7 +490,18 @@ def main():
             save_json(FILTER_FILE, {"extractor": {"file-filter": filter_expr(ids, hashes)}})
             rc, issues = gdl_logged(["--config", FILTER_FILE] + login_args() + ["--download-archive", ARCHIVE_FILE,
                                     "--sleep-request", "0.5", "-D", target, url])
-            results.append((name, pins, where(target), image_count(target) - had, rc, issues))
+            smaller, issues = fetch_smaller(issues, target)
+            new = image_count(target) - had
+            note = f"{smaller} of these saved at 736px (Pinterest refused the full-size image)" if smaller else ""
+            if new == 0 and not issues:   # say why nothing came down
+                files, _opened, _error = probe(url, 5)
+                images = [f for f in files if f.get("extension") not in VIDEO_EXTS]
+                owned = sum(1 for f in images if str(f.get("id")) in ids or str(f.get("filename", "")).lower() in hashes)
+                note = (f"checked its first {len(images)} images: {owned} already in your library" if images
+                        else "gallery-dl found no images on this board (videos are skipped)")
+            if smaller and not issues:
+                rc = 0   # the only problems were the refused full-size images, now saved smaller
+            results.append((name, pins, where(target), new, rc, issues, note))
             if os.path.isdir(target):  # a pin saved to two boards only comes down once
                 new_ids, new_hashes, _, _, _ = scan(target)
                 ids |= new_ids
@@ -433,13 +540,17 @@ def main():
 
     print("\n=== Done ===")
     print("  " + login)
-    for name, pins, folder, new, rc, issues in results:
+    for name, pins, folder, new, rc, issues, note in results:
         print(f"  Pinterest \"{name}\"{pin_text(pins)} -> {folder}: {new} new")
         show_issues(rc, issues)
-    for name in missing:
-        print(f"  Not downloaded: no Pinterest board called \"{name}\".")
+        if note:
+            print("      " + note)
+    for name, tried in missing:
+        print(f"  Not downloaded: couldn't open a board called \"{name}\".")
+        for attempt in tried[:2]:
+            print("      tried " + attempt[:180])
     if missing and boards:
-        print("  Your boards are: " + ", ".join(b[0] for b in boards))
+        print("  Boards in your board list: " + ", ".join(b[0] for b in boards))
     if art:
         print(f"  ArtStation likes -> {art[0]}: {art[1]} new")
         show_issues(art[2], art[3])
