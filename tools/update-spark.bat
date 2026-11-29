@@ -26,7 +26,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "2026-11-29.1"   # bump on every change so installed copies update themselves
+VERSION = "2026-11-29.2"   # bump on every change so installed copies update themselves
 UPDATE_URLS = ("https://raw.githubusercontent.com/JasonLayel/SparkLibrary/main/tools/update-spark.bat",
                "https://sparkjl.netlify.app/tools/update-spark.bat")
 
@@ -207,28 +207,27 @@ def scan(folder):
     return ids, hashes, counts, matched, unmatched
 
 
-def firefox_pinterest_cookies():
-    """Save your Pinterest login from Firefox as a cookies.txt for gallery-dl.
+def firefox_logins():
+    """[(profile folder, cookies.txt text)] for every Firefox profile with a Pinterest login,
+    most recently used first.
 
-    gallery-dl's own Firefox reader ignores the changes Firefox keeps in cookies.sqlite-wal
-    while it's running, which is often where a recent Pinterest login lives. Copying both
-    files and opening the copy lets SQLite apply those changes. Returns a status message,
-    and leaves COOKIES_FILE in place only when a Pinterest login was found."""
+    gallery-dl's own Firefox reader ignores cookies.sqlite-wal, where Firefox keeps recent
+    changes (often a fresh Pinterest login) while it's running. Copying the -wal file first
+    and then the database, and opening the copy, lets SQLite apply those changes."""
     profiles = os.path.join(os.environ.get("APPDATA", ""), "Mozilla", "Firefox", "Profiles")
-    databases = sorted(glob.glob(os.path.join(profiles, "*", "cookies.sqlite")), key=os.path.getmtime, reverse=True)
-    if not databases:
-        return "Couldn't find Firefox's cookies, so only your public boards are visible."
-    for db in databases:
+    databases = glob.glob(os.path.join(profiles, "*", "cookies.sqlite"))
+
+    def last_used(db):   # the -wal file is what changes while Firefox runs
+        return max(os.path.getmtime(f) for f in (db, db + "-wal") if os.path.exists(f))
+
+    logins = []
+    for db in sorted(databases, key=last_used, reverse=True):
         tmp = tempfile.mkdtemp(prefix="spark-cookies-")
         try:
             copy = os.path.join(tmp, "cookies.sqlite")
+            if os.path.exists(db + "-wal"):
+                shutil.copyfile(db + "-wal", copy + "-wal")
             shutil.copyfile(db, copy)
-            for suffix in ("-wal", "-shm"):
-                if os.path.exists(db + suffix):
-                    try:
-                        shutil.copyfile(db + suffix, copy + suffix)
-                    except OSError:
-                        pass
             con = sqlite3.connect(copy)
             try:
                 ms = con.execute("PRAGMA user_version").fetchone()[0] >= 16
@@ -253,12 +252,14 @@ def firefox_pinterest_cookies():
                 continue
             lines.append("\t".join([host, "TRUE" if host.startswith(".") else "FALSE", path or "/",
                                     "TRUE" if secure else "FALSE", str(expires), name, value]))
-        os.makedirs(DATA_DIR, exist_ok=True)
-        with open(COOKIES_FILE, "w", encoding="utf-8", newline="\n") as f:
-            f.write("\n".join(lines) + "\n")
-        return "Using your Pinterest login from Firefox."
-    return ("No Pinterest login found in Firefox, so only your public boards are visible. "
-            "Log in at pinterest.com in Firefox, then run this again.")
+        logins.append((os.path.basename(os.path.dirname(db)), "\n".join(lines) + "\n"))
+    return logins
+
+
+def use_login(text):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(COOKIES_FILE, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
 
 
 def login_args():
@@ -477,9 +478,24 @@ def main():
         os.remove(COOKIES_FILE)
     except OSError:
         pass
-    login = firefox_pinterest_cookies() if BROWSER == "firefox" else f"Using your {BROWSER.title()} login."
+    manual = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "pinterest-cookies.txt")
+    logins = []
+    if os.path.isfile(manual):
+        with open(manual, encoding="utf-8", errors="replace") as f:
+            logins.append(("pinterest-cookies.txt next to the updater", f.read()))
+    if BROWSER == "firefox":
+        logins += [(f"Firefox profile {name}", text) for name, text in firefox_logins()]
+    if logins:
+        use_login(logins[0][1])
+        login = f"Using your Pinterest login from {logins[0][0]}."
+    elif BROWSER == "firefox":
+        login = ("No Pinterest login found in Firefox, so only your public boards are visible. "
+                 "Log in at pinterest.com in Firefox, then run this again.")
+    else:
+        login = f"Using your {BROWSER.title()} login."
     print(login)
     boards, problem = list_boards()
+    secret_ok = None   # whether Pinterest accepted a login for a secret board (None: not needed)
     results, missing = [], []
     if not boards:
         print("Couldn't read your Pinterest boards. Make sure you're logged in to Pinterest in "
@@ -495,6 +511,21 @@ def main():
             else:
                 skipped.append(name)
         print(f"Found {len(boards)} boards in your board list.")
+        absent = [r for r in BOARDS if not r.get("loose") and not any(board_rule(b[0]) is r for b in boards)]
+        if absent and logins:
+            # Secret boards only open for a login Pinterest accepts; try each one we found.
+            test = absent[0].get("url") or f"https://www.pinterest.com/{PINTEREST_USER}/{slug_candidates(absent[0]['board'])[0]}/"
+            secret_ok = False
+            for source, text in logins:
+                use_login(text)
+                if probe(test, 1)[1]:
+                    login, secret_ok = f"Using your Pinterest login from {source}.", True
+                    break
+            if not secret_ok:
+                use_login(logins[0][1])
+                login = (f"Pinterest didn't accept the login from {', '.join(src for src, _ in logins)}"
+                         " for your secret boards.")
+            print(login)
         # Pinterest leaves secret boards out of that list, so open those directly by address.
         for rule in BOARDS:
             if rule.get("loose") or any(board_rule(b[0]) is rule for b in boards):
@@ -586,6 +617,10 @@ def main():
             print("      tried " + attempt[:180])
     if missing and boards:
         print("  Boards in your board list: " + ", ".join(b[0] for b in boards))
+    if missing and not secret_ok:
+        print("  To get secret boards: in Pinterest, make them public, run this again, then make them")
+        print("  secret again. Or save your Pinterest cookies with a Firefox \"cookies.txt\" add-on as")
+        print("  pinterest-cookies.txt next to update-spark.bat; it's used first when it's there.")
     if art:
         print(f"  ArtStation likes -> {art[0]}: {art[1]} new")
         show_issues(art[2], art[3])
