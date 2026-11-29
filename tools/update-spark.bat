@@ -26,7 +26,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "2026-11-29.2"   # bump on every change so installed copies update themselves
+VERSION = "2026-11-29.3"   # bump on every change so installed copies update themselves
 UPDATE_URLS = ("https://raw.githubusercontent.com/JasonLayel/SparkLibrary/main/tools/update-spark.bat",
                "https://sparkjl.netlify.app/tools/update-spark.bat")
 
@@ -77,7 +77,7 @@ PIN_ID_RE = re.compile(r"^(?:pinterest_(\d+)|(\d{9,20}))(?:[ _(-].*)?$", re.IGNO
 HASH_RE = re.compile(r"^([0-9a-f]{32})(?:[ _(-].*)?$", re.IGNORECASE)
 E_ID_RE = re.compile(r"^pinterest_(e\d+_[\w-]+)$")             # newer pins have IDs like "e1_AfqPSh..."
 DIRECTORY, URL, QUEUE = 2, 3, 6                              # gallery-dl -j message types
-VIDEO_EXTS = ("mp4", "m3u8")
+GET_EXTS = ("jpg", "jpeg", "png", "webp", "gif", "avif", "bmp")   # images only: Spark can't show video or audio
 
 
 def norm(name):
@@ -311,7 +311,7 @@ def list_boards():
 
 def filter_expr(ids, hashes):
     """gallery-dl evaluates this for each file and skips it when False."""
-    return (f"extension not in {VIDEO_EXTS!r} and str(id) not in {set(ids)!r}"
+    return (f"str(extension).lower() in {GET_EXTS!r} and str(id) not in {set(ids)!r}"
             f" and str(filename).lower() not in {set(hashes)!r}")
 
 
@@ -561,10 +561,10 @@ def main():
             note = f"{smaller} of these saved at 736px (Pinterest refused the full-size image)" if smaller else ""
             if new == 0 and not issues:   # say why nothing came down
                 files, _opened, _error = probe(url, 5)
-                images = [f for f in files if f.get("extension") not in VIDEO_EXTS]
+                images = [f for f in files if str(f.get("extension", "")).lower() in GET_EXTS]
                 owned = sum(1 for f in images if str(f.get("id")) in ids or str(f.get("filename", "")).lower() in hashes)
                 note = (f"checked its first {len(images)} images: {owned} already in your library" if images
-                        else "gallery-dl found no images on this board (videos are skipped)")
+                        else "gallery-dl found no images on this board (videos and audio are skipped)")
             if smaller and not issues:
                 rc = 0   # the only problems were the refused full-size images, now saved smaller
             results.append((name, pins, where(target), new, rc, issues, note))
