@@ -7,10 +7,11 @@ The line above is a tiny Windows launcher; everything below it is Python, run wi
 What it does:
   - Lists your Pinterest boards and downloads new pins from the boards you use,
     straight into the matching Spark folder (see BOARDS below).
-  - Pins from Reference & Sculpture go to "_To sort", because only you can say
-    whether each one belongs in Photo-Figure or Photo-Portrait.
-  - Downloads new ArtStation likes into "ArtStation Likes" (see ARTSTATION_MODE).
-  - Skips every image you already have, wherever you filed it, by recognising the
+  - Boards to sort by hand go to the "_Sorting" folder next to your Spark folder, which
+    isn't synced: Reference & Sculpture into "_Sorting\_To sort" (for Photo-Figure or
+    Photo-Portrait), the other sort-later boards into their own folders there, and
+    ArtStation likes into "_Sorting\ArtStation Likes" (see ARTSTATION_MODE).
+  - Skips every image you already have, in _Spark or _Sorting, by recognising the
     Pinterest pin ID or image hash in its file name. Images it downloads are
     remembered, so deleting one later doesn't bring it back.
 """
@@ -27,23 +28,25 @@ ARTSTATION_LIKES = "https://www.artstation.com/jasonlayel/likes"
 ARTSTATION_MODE = "off"
 BROWSER = "firefox"  # the browser you're logged in to Pinterest with: firefox, chrome or edge
 
+SORTING = "_Sorting"   # beside the Spark folder: images you'll sort by hand, kept out of Google Drive
 TO_SORT = "_To sort"
 ARTSTATION_FOLDER = "ArtStation Likes"
 # Pinterest board -> Spark folder. Board names match ignoring case and punctuation ("&", "/", "and").
 # A rule with "loose": True also catches any board whose name contains that name.
+# "sorting": True puts the folder in _Sorting instead of the Spark folder.
 BOARDS = [
     {"board": "Digital Painting",           "folder": "Environments"},
     {"board": "Sketching",                  "folder": "Character-Sketch"},
     {"board": "Character Design / Fashion", "folder": "Character-Render"},
-    {"board": "Reference & Sculpture",      "folder": TO_SORT},
-    # Each in its own folder, to sort later
-    {"board": "Chibi",                      "folder": "Chibi"},
-    {"board": "Pixel",                      "folder": "Pixel"},
-    {"board": "Still Life",                 "folder": "Still Life"},
-    {"board": "Value Study",                "folder": "Value Study"},
-    {"board": "Copic Exercises",            "folder": "Copic Exercises"},
-    {"board": "Watercolor Exercises",       "folder": "Watercolor Exercises"},
-    {"board": "Watercolor",                 "folder": "Watercolor"},
+    {"board": "Reference & Sculpture",      "folder": TO_SORT,                "sorting": True},
+    # Each in its own folder in _Sorting, to sort later
+    {"board": "Chibi",                      "folder": "Chibi",                "sorting": True},
+    {"board": "Pixel",                      "folder": "Pixel",                "sorting": True},
+    {"board": "Still Life",                 "folder": "Still Life",           "sorting": True},
+    {"board": "Value Study",                "folder": "Value Study",          "sorting": True},
+    {"board": "Copic Exercises",            "folder": "Copic Exercises",      "sorting": True},
+    {"board": "Watercolor Exercises",       "folder": "Watercolor Exercises", "sorting": True},
+    {"board": "Watercolor",                 "folder": "Watercolor",           "sorting": True},
 ]
 # Spark folders whose images came from Pinterest (used to recognise the Spark folder
 # and to check, on the first run, how many existing images can be matched to pins).
@@ -244,8 +247,16 @@ def main():
         print("Couldn't install gallery-dl. Check your internet connection and try again.")
         return
 
+    sorting = os.path.join(os.path.dirname(spark), SORTING)
+    os.makedirs(sorting, exist_ok=True)
+    home = os.path.dirname(spark)
+    where = lambda path: os.path.relpath(path, home)   # e.g. "_Spark\Environments"
+
     known = load_json(KNOWN_FILE, {})
     ids, hashes, before, matched, unmatched = scan(spark)
+    sort_ids, sort_hashes, _, _, _ = scan(sorting)
+    ids |= sort_ids
+    hashes |= sort_hashes
     ids |= set(known.get("ids", []))
     hashes |= set(known.get("hashes", []))
 
@@ -277,26 +288,25 @@ def main():
         for name, url, pins in boards:
             rule = board_rule(name)
             if rule:
-                plan.append((name, url, pins, rule["folder"]))
+                plan.append((name, url, pins, resolve_folder(sorting if rule.get("sorting") else spark, rule["folder"])))
             else:
                 skipped.append(name)
         missing = [rule["board"] for rule in BOARDS
                    if not rule.get("loose") and not any(board_rule(b[0]) is rule for b in boards)]
         print(f"Found {len(boards)} boards.")
-        for name, _url, pins, folder in plan:
-            print(f"  {name}{pin_text(pins)} -> {folder}")
+        for name, _url, pins, target in plan:
+            print(f"  {name}{pin_text(pins)} -> {where(target)}")
         for name in missing:
             print(f"Note: no board called \"{name}\" was found.")
         if skipped:
             print("Not downloading these boards: " + ", ".join(skipped))
-        for name, url, pins, folder in plan:
-            target = resolve_folder(spark, folder)
-            print(f"\n=== Pinterest \"{name}\" -> {os.path.basename(target)} ===")
+        for name, url, pins, target in plan:
+            print(f"\n=== Pinterest \"{name}\" -> {where(target)} ===")
             had = image_count(target)
             save_json(FILTER_FILE, {"extractor": {"file-filter": filter_expr(ids, hashes)}})
             rc = gdl(["--config", FILTER_FILE, "--cookies-from-browser", BROWSER, "--download-archive", ARCHIVE_FILE,
                       "--sleep-request", "0.5", "-D", target, url]).returncode
-            results.append((name, pins, os.path.basename(target), image_count(target) - had, rc))
+            results.append((name, pins, where(target), image_count(target) - had, rc))
             if os.path.isdir(target):  # a pin saved to two boards only comes down once
                 new_ids, new_hashes, _, _, _ = scan(target)
                 ids |= new_ids
@@ -304,18 +314,20 @@ def main():
 
     art = None
     if ARTSTATION_MODE in ("all", "main"):
-        target = resolve_folder(spark, ARTSTATION_FOLDER)
-        print(f"\n=== ArtStation likes -> {os.path.basename(target)} ===")
+        target = resolve_folder(sorting, ARTSTATION_FOLDER)
+        print(f"\n=== ArtStation likes -> {where(target)} ===")
         args = ["--download-archive", ARCHIVE_FILE, "--sleep-request", "0.5", "-D", target, ARTSTATION_LIKES]
         if ARTSTATION_MODE == "main":   # only the first image of each liked project
             save_json(FILTER_FILE, {"extractor": {"file-filter": "num == 1"}})
             args = ["--config", FILTER_FILE] + args
         had = image_count(target)
         rc = gdl(args).returncode
-        art = (os.path.basename(target), image_count(target) - had, rc)
+        art = (where(target), image_count(target) - had, rc)
 
     after_ids, after_hashes, _, _, _ = scan(spark)
-    save_json(KNOWN_FILE, {"ids": sorted(ids | after_ids), "hashes": sorted(hashes | after_hashes)})
+    sort_ids, sort_hashes, _, _, _ = scan(sorting)
+    save_json(KNOWN_FILE, {"ids": sorted(ids | after_ids | sort_ids),
+                           "hashes": sorted(hashes | after_hashes | sort_hashes)})
     settings["first_run_done"] = True
     save_json(SETTINGS_FILE, settings)
 
@@ -331,8 +343,8 @@ def main():
         print(f"  ArtStation likes -> {art[0]}: {art[1]} new{problems if art[2] else ''}")
     else:
         print("  ArtStation: paused (ARTSTATION_MODE is \"off\").")
-    if any(r[2].lower() == TO_SORT.lower() and r[3] for r in results):
-        print(f"Move the images in \"{TO_SORT}\" into Photo-Figure or Photo-Portrait when you have a minute.")
+    if any(os.path.basename(r[2]).lower() == TO_SORT.lower() and r[3] for r in results):
+        print(f"Move the images in \"{SORTING}\\{TO_SORT}\" into Photo-Figure or Photo-Portrait when you have a minute.")
     print("When Google Drive finishes syncing, press Refresh in Spark Studio.")
 
 

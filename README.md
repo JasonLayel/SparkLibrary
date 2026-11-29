@@ -35,15 +35,19 @@ and the access token lives only in memory.
 [gallery-dl](https://codeberg.org/mikf/gallery-dl). It's a one-line Windows launcher
 followed by a Python script, so double-clicking it is all you do.
 
-- Each Pinterest board downloads straight into its Spark folder: Digital Painting →
-  `Environments`, Sketching → `Character-Sketch`, Character Design & Fashion →
-  `Character-Render`. Reference and Sculpture pins go to `_To sort`, to be filed into
-  `Photo-Figure` or `Photo-Portrait` by hand. Other boards are left alone. The mapping
-  is the `BOARDS` list at the top of the script.
-- ArtStation likes go to `ArtStation Likes`.
-- Images you already have are skipped wherever they're filed, by the Pinterest pin ID
-  (`pinterest_<id>…`) or image hash in their file name. Everything it has seen is
-  remembered in `%LOCALAPPDATA%\SparkStudio`, so a file you delete doesn't come back.
+- Main boards download straight into their Spark folders: Digital Painting →
+  `Environments`, Sketching → `Character-Sketch`, Character Design / Fashion →
+  `Character-Render`.
+- Boards to sort by hand go to `_Sorting`, a folder next to the Spark folder that isn't
+  synced to Drive: Reference & Sculpture → `_Sorting\_To sort` (for Photo-Figure /
+  Photo-Portrait), and Chibi, Pixel, Still Life, Value Study, Copic Exercises,
+  Watercolor Exercises and Watercolor each into their own folder there. ArtStation
+  likes go to `_Sorting\ArtStation Likes` when `ARTSTATION_MODE` is `all` or `main`
+  (it's `off` for now). Other boards are left alone. The mapping is the `BOARDS` list at
+  the top of the script.
+- Images you already have are skipped, in `_Spark` or `_Sorting`, by the pin ID or
+  Pinterest image code in their file name. Everything it has seen is remembered in
+  `%LOCALAPPDATA%\SparkStudio`, so a file you delete or move elsewhere doesn't come back.
 
 To run it:
 
