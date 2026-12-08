@@ -23,8 +23,15 @@ random, with study tools and dataset prep — everything runs locally in the bro
   **Often skipped**. **Draw by tag** limits drawing to one tag (e.g. `face-front`). Note
   that tags also go into LoRA dataset captions. On Google Drive, byte-identical
   duplicate files show only once.
-- **Cross-device sync** — favorites, tags, dataset, and settings sync through a hidden
-  app file in your Google Drive.
+- **Drawing sessions** — **Drawing mode** (`M`) goes full screen with just the reference
+  and a big timer; the controls fade when the mouse rests. **Float** (Chrome/Edge) opens a
+  small always-on-top window with the reference, timer and Next, to keep over your
+  painting app. **Copy** (`C`) puts the image on the clipboard to paste into a painting
+  app. **Breaks** adds a 5-minute break after every 25 minutes of drawing.
+- **Practice stats** — minutes drawn today and this week, and a day streak (2+ minutes a
+  day). Time counts while a reference is showing and you're active or a timer is running.
+- **Cross-device sync** — favorites, tags, dataset, practice time, and settings sync
+  through a hidden app file in your Google Drive.
 
 Nothing is uploaded to any server: Google Drive access is client-side and read-only,
 and the access token lives only in memory.
